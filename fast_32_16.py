@@ -1,205 +1,548 @@
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import csv
+from dataclasses import dataclass, field
+from datetime import datetime
+import math
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+
+import cv2
 import numpy as np
 import serial
-import threading
-import cv2
-import time
-from scipy.ndimage import gaussian_filter  # (still unused unless you enable)
 
-# =========================
-# SAME visualization settings as old code
-# =========================
-contact_data_norm = np.zeros((16, 32), dtype=np.float32)
-WINDOW_WIDTH = contact_data_norm.shape[1] * 30
-WINDOW_HEIGHT = contact_data_norm.shape[0] * 30
-cv2.namedWindow("Contact Data_left", cv2.WINDOW_NORMAL)
-cv2.resizeWindow("Contact Data_left", WINDOW_WIDTH, WINDOW_HEIGHT)
 
-THRESHOLD = 15
-NOISE_SCALE = 60
-flag = False
-
-# =========================
-# NEW serial format settings
-# =========================
 MAGIC = b"\xAA\x55"
 ROWS, COLS = 16, 32
-FRAME_BYTES = ROWS * COLS  # 512
-INIT_FRAMES = 30
+PAYLOAD_BYTES = ROWS * COLS
+FRAME_BYTES = len(MAGIC) + PAYLOAD_BYTES
+CALIBRATION_SKIP_FRAMES = 10
+CALIBRATION_SAMPLE_FRAMES = 50
+ADC_LEVELS = 256
 
 PORT = "COM6"
 BAUD = 2_000_000
+READ_BYTES = 300
+TIMEOUT_MS = 5.0
+READ_POLL_SECONDS = 0.001
+HISTORY_SECONDS = 10
+DISPLAY_HZ = 30
+RECORD_SECONDS = 10
+RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
+
+HEATMAP_WINDOW = "Contact Data_left"
+DIAGNOSTICS_WINDOW = "Raw ADC and serial diagnostics"
+GRID_X, GRID_Y = 32, 74
+CELL_WIDTH, CELL_HEIGHT = 30, 22
+PANEL_WIDTH = GRID_X + COLS * CELL_WIDTH + 16
+PANEL_HEIGHT = 656
+RECORD_BUTTON = (850, 12, PANEL_WIDTH - 16, 41)
 
 
-def temporal_filter(new_frame, prev_frame, alpha=0.5):
-    return alpha * new_frame + (1 - alpha) * prev_frame
+class FrameParser:
+    def __init__(self):
+        self.buffer = bytearray()
 
-
-def readThread(serDev):
-    """
-    Replacement for old readline()/text parsing thread.
-    Reads frames: 0xAA 0x55 + 512 bytes.
-    Produces contact_data_norm like old code.
-    """
-    global contact_data_norm, flag
-
-    ring = bytearray()
-    frame_buf = bytearray(FRAME_BYTES)
-
-    data_tac = []
-    t1 = time.time()
-    flag = False
-
-    serDev.timeout = 0.01 # helps responsiveness
-
-    def read_exact(n):
-        """Read exactly n bytes from serial (blocking up to timeout loops)."""
-        buf = bytearray(n)
-        mv = memoryview(buf)
-        got = 0
-        while got < n:
-            r = serDev.readinto(mv[got:])
-            if r is None:
-                r = 0
-            if r == 0:
-                return None
-            got += r
-        return buf
-
-    # -------------------------
-    # 1) Initialization: collect INIT_FRAMES and compute median baseline
-    # -------------------------
-    while True:
-        chunk = serDev.read(4096)
-        if not chunk:
-            continue
-        ring.extend(chunk)
-
-        # keep buffer bounded
-        if len(ring) > 50000:
-            ring = ring[-50000:]
-
-        idx = ring.find(MAGIC)
-        if idx < 0:
-            # keep last byte in case marker splits
-            if len(ring) > 1:
-                ring = ring[-1:]
-            continue
-
-        # drop before marker, consume marker
-        if idx > 0:
-            del ring[:idx]
-        if len(ring) < 2:
-            continue
-        del ring[:2]
-
-        # read one frame (512)
-        if len(ring) >= FRAME_BYTES:
-            frame_buf[:] = ring[:FRAME_BYTES]
-            del ring[:FRAME_BYTES]
-        else:
-            have = len(ring)
-            frame_buf[:have] = ring[:have]
-            del ring[:have]
-            rem = FRAME_BYTES - have
-            rest = read_exact(rem)
-            if rest is None:
-                ring.clear()
-                continue
-            frame_buf[have:] = rest
-
-        frame = np.frombuffer(frame_buf, dtype=np.uint8).reshape((ROWS, COLS)).astype(np.float32)
-        data_tac.append(frame)
-
-        now = time.time()
-        print("init fps", 1 / (now - t1 + 1e-9))
-        t1 = time.time()
-
-        if len(data_tac) >= INIT_FRAMES:
-            break
-
-    data_tac = np.stack(data_tac, axis=0)  # (N,16,32)
-    median = np.median(data_tac, axis=0)
-    flag = True
-    print("Finish Initialization!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
-
-    # -------------------------
-    # 2) Streaming loop: update contact_data_norm per frame
-    # -------------------------
-    while True:
-        chunk = serDev.read(8192)
-        if not chunk:
-            continue
-        ring.extend(chunk)
-
-        if len(ring) > 50000:
-            ring = ring[-50000:]
-
-        # parse as many complete frames as available
+    def feed(self, chunk):
+        """Return complete frames, leaving any incomplete frame for the next read."""
+        self.buffer.extend(chunk)
+        frames = []
+        start = 0
         while True:
-            idx = ring.find(MAGIC)
-            if idx < 0:
-                # keep last byte for split marker
-                if len(ring) > 1:
-                    ring = ring[-1:]
+            header = self.buffer.find(MAGIC, start)
+            if header < 0:
+                # Only an unconsumed final 0xAA can start a split header.
+                keep = start < len(self.buffer) and self.buffer[-1] == MAGIC[0]
+                start = len(self.buffer) - int(keep)
                 break
-
-            # drop before marker
-            if idx > 0:
-                del ring[:idx]
-
-            # need marker + frame
-            if len(ring) < 2 + FRAME_BYTES:
-                # not enough yet
+            end = header + FRAME_BYTES
+            if end > len(self.buffer):
+                start = header
                 break
+            payload = bytes(self.buffer[header + len(MAGIC):end])
+            frames.append(np.frombuffer(payload, dtype=np.uint8).reshape(ROWS, COLS))
+            start = end
 
-            # consume marker
-            del ring[:2]
-
-            # take frame bytes
-            frame_bytes = ring[:FRAME_BYTES]
-            del ring[:FRAME_BYTES]
-
-            backup = np.frombuffer(frame_bytes, dtype=np.uint8).reshape((ROWS, COLS)).astype(np.float32)
-
-            # old-style processing
-            contact_data = backup - median - THRESHOLD
-            contact_data = np.clip(contact_data, 0, 100)
-
-            if np.max(contact_data) < THRESHOLD:
-                contact_data_norm = contact_data / NOISE_SCALE
-            else:
-                contact_data_norm = contact_data / (np.max(contact_data) + 1e-6)
+        del self.buffer[:start]
+        return frames
 
 
-# =========================
-# Start serial + thread (same as old code)
-# =========================
-serDev = serial.Serial(PORT, BAUD)
-serDev.flush()
-serDev.reset_input_buffer()
+@dataclass(frozen=True)
+class ReadResult:
+    requested: int
+    received: int
+    frames: int
+    tail_bytes: int
+    elapsed: float
 
-serialThread = threading.Thread(target=readThread, args=(serDev,))
-serialThread.daemon = True
-serialThread.start()
+    @property
+    def shortfall(self):
+        return self.requested - self.received
 
-# =========================
-# Main visualization loop (same style as old)
-# =========================
-prev_frame = np.zeros_like(contact_data_norm, dtype=np.float32)
+    @property
+    def timed_out(self):
+        # The reader publishes only full batches or batches whose deadline expired.
+        return self.received < self.requested
+
+    @property
+    def tail_status(self):
+        if self.tail_bytes == 1:
+            return "header?"
+        if self.tail_bytes:
+            return f"{FRAME_BYTES - self.tail_bytes} B"
+        return "-"
+
+
+@dataclass(frozen=True)
+class View:
+    raw: np.ndarray | None
+    baseline: np.ndarray | None
+    normalized: np.ndarray | None
+    frame_number: int
+    history: tuple
+    recent_reads: tuple
+    error: str | None
+
+
+@dataclass
+class PointRecording:
+    point: tuple[int, int]
+    started_at: float
+    samples: list[tuple[float, int]] = field(default_factory=list)
+    complete: bool = False
+
+
+class Acquisition:
+    def __init__(self):
+        self.parser = FrameParser()
+        self.lock = threading.Lock()
+        self.raw = None
+        self.baseline = None
+        self.normalized = None
+        self.frame_number = 0
+        self.history = deque()
+        self.recent_reads = deque(maxlen=10)
+        self.calibration_frames = []
+        self.interval_start = None
+        self.interval_reads = []
+        self.interval_frames = 0
+        self.error = None
+        self.recording = None
+
+    def ingest(self, chunk, requested, received_at, elapsed):
+        frames = self.parser.feed(chunk)
+        result = ReadResult(
+            requested, len(chunk), len(frames), len(self.parser.buffer), elapsed,
+        )
+        with self.lock:
+            live_frames = len(frames)
+            if self.baseline is None:
+                skip_count = min(max(CALIBRATION_SKIP_FRAMES - self.frame_number, 0), len(frames))
+                sample_count = min(
+                    CALIBRATION_SAMPLE_FRAMES - len(self.calibration_frames),
+                    len(frames) - skip_count,
+                )
+                calibration_end = skip_count + sample_count
+                self.calibration_frames.extend(frames[skip_count:calibration_end])
+                live_frames -= calibration_end
+                if len(self.calibration_frames) == CALIBRATION_SAMPLE_FRAMES:
+                    samples = np.stack(self.calibration_frames)
+                    self.baseline = np.median(samples, axis=0).astype(np.float32)
+                    self.calibration_frames.clear()
+                    self.interval_start = received_at - elapsed
+
+            if frames:
+                self.raw = frames[-1]
+                self.history.extend((received_at, frame) for frame in frames)
+                self.frame_number += len(frames)
+
+            recording = self.recording
+            if recording is not None and not recording.complete:
+                if received_at >= recording.started_at + RECORD_SECONDS:
+                    recording.complete = True
+                elif received_at >= recording.started_at:
+                    recording.samples.extend((received_at, int(frame[recording.point])) for frame in frames)
+
+            if live_frames:
+                self.normalized = np.maximum(self.raw - self.baseline, 0) / (ADC_LEVELS - self.baseline)
+
+            self.recent_reads.append(result)
+            if self.interval_start is not None:
+                self.interval_reads.append(result)
+                self.interval_frames += live_frames
+
+    def snapshot(self, now):
+        with self.lock:
+            while self.history and self.history[0][0] < now - HISTORY_SECONDS:
+                self.history.popleft()
+            return View(
+                self.raw, self.baseline, self.normalized, self.frame_number,
+                tuple(self.history), tuple(self.recent_reads), self.error,
+            )
+
+    def take_interval(self, now):
+        with self.lock:
+            if self.interval_start is None or now - self.interval_start < 1:
+                return None
+            interval = now - self.interval_start, self.interval_frames, self.interval_reads
+            self.interval_start = now
+            self.interval_frames = 0
+            self.interval_reads = []
+        return interval
+
+    def start_recording(self, point, now):
+        with self.lock:
+            if self.recording is None and self.error is None:
+                self.recording = PointRecording(point, now)
+                return self.recording
+        return None
+
+    def recording_to_save(self, include_partial=False):
+        with self.lock:
+            # Only hand off the samples once the reader has crossed the deadline,
+            # failed, or joined during shutdown.
+            recording = self.recording
+            if recording is not None and (recording.complete or self.error is not None or include_partial):
+                return recording
+        return None
+
+    def clear_saved_recording(self):
+        with self.lock:
+            self.recording = None
+
+
+def write_recording(recording):
+    row, col = recording.point
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    suffix = "" if recording.complete else "_partial"
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    path = RECORDINGS_DIR / f"raw_r{row:02d}_c{col:02d}_{stamp}{suffix}.csv"
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=path.parent, suffix=".tmp", delete=False,
+        ) as file:
+            temporary = Path(file.name)
+            writer = csv.writer(file)
+            writer.writerow(("sample", "time_s", "row", "col", "raw_adc"))
+            for index, (received_at, value) in enumerate(recording.samples, start=1):
+                writer.writerow((index, f"{received_at - recording.started_at:.6f}", row, col, value))
+        temporary.replace(path)
+        return path
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def save_point_recording(acquisition, include_partial=False):
+    recording = acquisition.recording_to_save(include_partial)
+    if recording is None:
+        return None
+    try:
+        path = write_recording(recording)
+    except OSError as error:
+        print(f"Could not save recording: {error}", file=sys.stderr, flush=True)
+        return False, "Save failed. Click Retry save or see terminal."
+    acquisition.clear_saved_recording()
+    kind = "recording" if recording.complete else "partial recording"
+    print(f"Saved {kind} ({len(recording.samples)} samples) to {path}", flush=True)
+    return True, f"Saved {len(recording.samples)} samples to recordings/"
+
+
+def read_serial(port, read_bytes, timeout_seconds, acquisition, stop):
+    """Collect batches from a nonblocking port until full or the deadline expires."""
+    try:
+        while not stop.is_set():
+            started = time.perf_counter()
+            deadline = started + timeout_seconds
+            chunk = bytearray()
+            while not stop.is_set():
+                # The port only returns available bytes. Python owns the batch deadline.
+                chunk.extend(port.read(read_bytes - len(chunk)))
+                received_at = time.perf_counter()
+                remaining = deadline - received_at
+                if len(chunk) == read_bytes or remaining <= 0:
+                    break
+                time.sleep(min(READ_POLL_SECONDS, remaining))
+
+            if stop.is_set():
+                break
+            acquisition.ingest(chunk, read_bytes, received_at, received_at - started)
+    except serial.SerialException as error:
+        print(f"Serial error: {error}", file=sys.stderr, flush=True)
+        with acquisition.lock:
+            acquisition.error = str(error)
+
+
+def grid_point(x, y):
+    col = (x - GRID_X) // CELL_WIDTH
+    row = (y - GRID_Y) // CELL_HEIGHT
+    if 0 <= row < ROWS and 0 <= col < COLS:
+        return row, col
+    return None
+
+
+def label(image, text, x, y, scale=0.42, color=(224, 229, 234)):
+    cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
+
+
+def draw_grid(image, raw, selected):
+    grid_color = (62, 70, 80)
+    right = GRID_X + COLS * CELL_WIDTH
+    bottom = GRID_Y + ROWS * CELL_HEIGHT
+    selected_y, selected_x = selected
+    x, y = GRID_X + selected_x * CELL_WIDTH, GRID_Y + selected_y * CELL_HEIGHT
+    cv2.rectangle(image, (x, y), (x + CELL_WIDTH, y + CELL_HEIGHT), (70, 86, 43), -1)
+
+    for col in range(COLS + 1):
+        x = GRID_X + col * CELL_WIDTH
+        cv2.line(image, (x, GRID_Y), (x, bottom), grid_color, 1)
+        if col < COLS:
+            label(image, str(col), x + 6, GRID_Y - 7, 0.36)
+    for row in range(ROWS + 1):
+        y = GRID_Y + row * CELL_HEIGHT
+        cv2.line(image, (GRID_X, y), (right, y), grid_color, 1)
+        if row < ROWS:
+            label(image, str(row), 8, y + 15, 0.36)
+    if raw is not None:
+        for (row, col), value in np.ndenumerate(raw):
+            label(image, f"{value:>3}", GRID_X + col * CELL_WIDTH + 3,
+                  GRID_Y + row * CELL_HEIGHT + 15, 0.38)
+
+
+def draw_history(image, view, selected, now):
+    left, right = 42, 478
+    top, bottom = 464, 627
+    label(image, "Raw ADC over the last 10 s", left, 451)
+    for value in (0, 64, 128, 192, 255):
+        y = bottom - round((bottom - top) * value / 255)
+        cv2.line(image, (left, y), (right, y), (62, 70, 80), 1)
+        label(image, f"{value:>3}", 10, y + 4, 0.35)
+    label(image, "-10 s", left, 645, 0.35)
+    label(image, "Now", right - 25, 645, 0.35)
+
+    if view.baseline is not None:
+        baseline_y = bottom - round((bottom - top) * float(view.baseline[selected]) / 255)
+        cv2.line(image, (left, baseline_y), (right, baseline_y), (56, 160, 240), 1, cv2.LINE_AA)
+        label(image, "Baseline", right - 62, 451, 0.35, (56, 160, 240))
+    if view.history:
+        points = np.asarray(
+            [
+                (left + round((right - left) * (1 - (now - stamp) / HISTORY_SECONDS)),
+                 bottom - round((bottom - top) * int(frame[selected]) / 255))
+                for stamp, frame in view.history
+            ],
+            dtype=np.int32,
+        )
+        np.clip(points[:, 0], left, right, out=points[:, 0])
+        cv2.polylines(image, [points], False, (200, 222, 90), 1, cv2.LINE_AA)
+        cv2.circle(image, tuple(points[-1]), 2, (200, 222, 90), -1)
+
+
+def draw_reads(image, recent_reads):
+    label(image, "Last 10 reads (newest first)", 512, 451)
+    columns = (
+        (512, "Read"),
+        (557, "Received / Req"),
+        (664, "Missing B"),
+        (740, "Frames"),
+        (793, "Tail need"),
+        (865, "Read ms"),
+        (936, "Timeout"),
+    )
+    for x, title in columns:
+        label(image, title, x, 473, 0.38)
+    for index, result in enumerate(reversed(recent_reads), start=1):
+        values = (
+            "Latest" if index == 1 else str(index),
+            f"{result.received} / {result.requested}",
+            str(result.shortfall),
+            str(result.frames),
+            result.tail_status,
+            f"{result.elapsed * 1000:.2f}",
+            "Yes" if result.timed_out else "No",
+        )
+        for (x, _), value in zip(columns, values):
+            label(image, value, x, 473 + index * 16, 0.37)
+
+
+def render_diagnostics(view, selected, now, rates, record_button="Start", record_status=""):
+    image = np.full((PANEL_HEIGHT, PANEL_WIDTH, 3), (30, 35, 43), dtype=np.uint8)
+    if view.baseline is not None:
+        progress = rates
+    elif view.frame_number < CALIBRATION_SKIP_FRAMES:
+        progress = f"Warm-up {view.frame_number}/{CALIBRATION_SKIP_FRAMES}"
+    else:
+        sampled = view.frame_number - CALIBRATION_SKIP_FRAMES
+        progress = f"Calibrating {sampled}/{CALIBRATION_SAMPLE_FRAMES}"
+    label(image, "Raw ADC   0-255 counts", GRID_X, 24, 0.56)
+    if view.error:
+        label(image, f"Serial error: {view.error}"[:100], 290, 24, 0.45, (94, 126, 252))
+    else:
+        label(image, progress, 290, 24, 0.45)
+
+    raw_text, baseline_text, delta_text = "-", "-", "-"
+    if view.raw is not None:
+        raw_text = str(int(view.raw[selected]))
+        if view.baseline is not None:
+            baseline = float(view.baseline[selected])
+            baseline_text = f"{baseline:.1f}"
+            delta_text = f"{int(raw_text) - baseline:+.1f}"
+    label(
+        image,
+        f"Selected r{selected[0]} c{selected[1]}    Raw {raw_text}    "
+        f"Baseline {baseline_text}    Delta {delta_text}",
+        GRID_X, 48,
+    )
+    left, top, right, bottom = RECORD_BUTTON
+    button_color = (62, 70, 80) if record_button == "Recording" else (109, 103, 44)
+    cv2.rectangle(image, (left, top), (right, bottom), button_color, -1)
+    label(image, record_button, left + 14, top + 20)
+    if record_status:
+        label(image, record_status, 480, 48)
+    draw_grid(image, view.raw, selected)
+    draw_history(image, view, selected, now)
+    draw_reads(image, view.recent_reads)
+    return image
+
+
+def run_display(acquisition):
+    selected = (0, 0)
+    recording = None
+    save_failed = False
+    record_status = ""
+
+    def handle_click(event, x, y, _flags, _param):
+        nonlocal selected, recording, save_failed
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        left, top, right, bottom = RECORD_BUTTON
+        if left <= x <= right and top <= y <= bottom:
+            if save_failed:
+                save_failed = False
+            elif recording is None:
+                recording = acquisition.start_recording(selected, time.perf_counter())
+            return
+        point = grid_point(x, y)
+        if point is not None:
+            selected = point
+
+    cv2.namedWindow(HEATMAP_WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(HEATMAP_WINDOW, COLS * 30, ROWS * 30)
+    # Native image coordinates match the clickable cells in this window.
+    cv2.namedWindow(DIAGNOSTICS_WINDOW, cv2.WINDOW_AUTOSIZE)
+    cv2.setMouseCallback(DIAGNOSTICS_WINDOW, handle_click)
+    empty = np.zeros((ROWS, COLS), dtype=np.uint8)
+    cv2.imshow(HEATMAP_WINDOW, cv2.applyColorMap(empty, cv2.COLORMAP_VIRIDIS))
+    next_refresh = 0.0
+    last_drawn = 0
+    displayed_frames = 0
+    rates = "Collecting frame-rate statistics"
+
+    while True:
+        now = time.perf_counter()
+        if now >= next_refresh:
+            next_refresh = now + 1 / DISPLAY_HZ
+            view = acquisition.snapshot(now)
+            interval = acquisition.take_interval(now)
+            if interval is not None:
+                seconds, frames, reads = interval
+                rates = f"Parsed {frames / seconds:.1f} FPS     Displayed {displayed_frames / seconds:.1f} FPS"
+                timeout_pct = 100 * sum(item.timed_out for item in reads) / len(reads) if reads else 0
+                mean_bytes = sum(item.received for item in reads) / len(reads) if reads else 0
+                p95_ms = np.percentile([item.elapsed for item in reads], 95) * 1000 if reads else 0
+                print(f"{rates}     Reads {len(reads)}     Timeouts {timeout_pct:.1f}%     "
+                      f"Mean {mean_bytes:.1f} B     Read p95 {p95_ms:.2f} ms", flush=True)
+                displayed_frames = 0
+
+            if view.normalized is not None and view.frame_number != last_drawn:
+                pixels = (view.normalized * 255).astype(np.uint8)
+                cv2.imshow(HEATMAP_WINDOW, cv2.applyColorMap(pixels, cv2.COLORMAP_VIRIDIS))
+                last_drawn = view.frame_number
+                displayed_frames += 1
+
+            record_button = "Start"
+            if recording is not None:
+                if not save_failed:
+                    outcome = save_point_recording(acquisition)
+                    if outcome is not None:
+                        saved, record_status = outcome
+                        save_failed = not saved
+                        if saved:
+                            recording = None
+                if save_failed:
+                    record_button = "Retry save"
+                elif recording is not None:
+                    record_button = "Recording"
+                    row, col = recording.point
+                    elapsed = min(now - recording.started_at, RECORD_SECONDS)
+                    record_status = f"Recording r{row} c{col}   {elapsed:.1f}/{RECORD_SECONDS} s"
+            panel = render_diagnostics(view, selected, now, rates, record_button, record_status)
+            cv2.imshow(DIAGNOSTICS_WINDOW, panel)
+
+        key = cv2.waitKey(5) & 0xFF
+        if key in (27, ord("q")):
+            return
+        try:
+            if any(cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1
+                   for window in (HEATMAP_WINDOW, DIAGNOSTICS_WINDOW)):
+                return
+        except cv2.error:
+            # Some HighGUI backends raise when the user closes a window.
+            return
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Display FlexiTac raw ADC and serial diagnostics.")
+    parser.add_argument(
+        "--read-bytes", type=int, default=READ_BYTES,
+        help="bytes requested per read (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--timeout-ms", type=float, default=TIMEOUT_MS,
+        help="software deadline for each read batch in ms (default: %(default)s)",
+    )
+    args = parser.parse_args()
+    if args.read_bytes <= 0:
+        parser.error("--read-bytes must be positive")
+    if not math.isfinite(args.timeout_ms) or args.timeout_ms <= 0:
+        parser.error("--timeout-ms must be finite and positive")
+
+    acquisition = Acquisition()
+    stop = threading.Event()
+    recording_saved = None
+    try:
+        with serial.Serial(PORT, BAUD, timeout=0) as port:
+            port.reset_input_buffer()
+            print(f"{PORT}  {BAUD} baud  read {args.read_bytes} B  "
+                  f"timeout {args.timeout_ms:g} ms (software deadline)", flush=True)
+            reader = threading.Thread(
+                target=read_serial,
+                args=(port, args.read_bytes, args.timeout_ms / 1000, acquisition, stop),
+            )
+            reader.start()
+            try:
+                run_display(acquisition)
+            finally:
+                stop.set()
+                while reader.is_alive():
+                    port.cancel_read()
+                    reader.join(0.05)
+                recording_saved = save_point_recording(acquisition, include_partial=True)
+                cv2.destroyAllWindows()
+    except serial.SerialException as error:
+        print(f"Serial error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    return int(acquisition.error is not None or (recording_saved is not None and not recording_saved[0]))
+
 
 if __name__ == "__main__":
-    print("receive data test")
-
-    while True:
-        for i in range(300):
-            if flag:
-                temp_filtered_data = temporal_filter(contact_data_norm, prev_frame, alpha=0.2)
-                prev_frame = temp_filtered_data
-
-                temp_filtered_data_scaled = np.clip(temp_filtered_data * 255.0, 0, 255).astype(np.uint8)
-                colormap = cv2.applyColorMap(temp_filtered_data_scaled, cv2.COLORMAP_VIRIDIS)
-
-                cv2.imshow("Contact Data_left", colormap)
-                cv2.waitKey(1)
-
-            time.sleep(0.005)
+    sys.exit(main())
