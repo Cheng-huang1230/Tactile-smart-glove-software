@@ -47,13 +47,35 @@ RECORD_BUTTONS = (
 )
 
 
+@dataclass(frozen=True)
+class FramingStats:
+    boundary_errors: int
+    short_513: int
+    short_512: int
+    discarded_bytes: int
+
+
 class FrameParser:
     def __init__(self):
         self.buffer = bytearray()
+        self.boundary_errors = 0
+        self.short_513 = 0
+        self.short_512 = 0
+        self.discarded_bytes = 0
+        self._buffer_offset = 0
+        self._recovery_start = None
+
+    @property
+    def recovering(self):
+        return self._recovery_start is not None
+
+    def stats(self):
+        return FramingStats(self.boundary_errors, self.short_513, self.short_512, self.discarded_bytes)
 
     def feed(self, chunk):
-        """Return complete frames, leaving any incomplete frame for the next read."""
+        """Emit a frame only when the next header confirms its length."""
         self.buffer.extend(chunk)
+        header_size = len(MAGIC)
         frames = []
         start = 0
         while True:
@@ -64,13 +86,45 @@ class FrameParser:
                 start = len(self.buffer) - int(keep)
                 break
             end = header + FRAME_BYTES
-            if end > len(self.buffer):
+            if end + header_size > len(self.buffer):
                 start = header
                 break
-            payload = bytes(self.buffer[header + len(MAGIC):end])
+
+            if not self.buffer.startswith(MAGIC, end):
+                if not self.recovering:
+                    self.boundary_errors += 1
+                    self._recovery_start = self._buffer_offset + header
+
+                # Prefer the likely next header after a one- or two-byte loss.
+                # Confirm it against a further header before skipping the short frame.
+                short_end = self.buffer.find(MAGIC, end - 2, end + 1)
+                if short_end >= 0:
+                    following = short_end + FRAME_BYTES
+                    if following + header_size > len(self.buffer):
+                        start = header
+                        break
+                    if self.buffer.startswith(MAGIC, following):
+                        start = short_end
+                        continue
+
+                # Retest subsequent candidates, including any marker within this payload.
+                start = header + header_size
+                continue
+
+            if self.recovering:
+                skipped = self._buffer_offset + header - self._recovery_start
+                if skipped == FRAME_BYTES - 1:
+                    self.short_513 += 1
+                elif skipped == FRAME_BYTES - 2:
+                    self.short_512 += 1
+                self._recovery_start = None
+
+            payload = bytes(self.buffer[header + header_size:end])
             frames.append(np.frombuffer(payload, dtype=np.uint8).reshape(ROWS, COLS))
             start = end
 
+        self.discarded_bytes += start - len(frames) * FRAME_BYTES
+        self._buffer_offset += start
         del self.buffer[:start]
         return frames
 
@@ -82,6 +136,7 @@ class ReadResult:
     frames: int
     tail_bytes: int
     elapsed: float
+    recovering: bool
 
     @property
     def shortfall(self):
@@ -94,8 +149,12 @@ class ReadResult:
 
     @property
     def tail_status(self):
+        if self.recovering:
+            return "Resync"
         if self.tail_bytes == 1:
             return "header?"
+        if self.tail_bytes >= FRAME_BYTES:
+            return "Next hdr"
         if self.tail_bytes:
             return f"{FRAME_BYTES - self.tail_bytes} B"
         return "-"
@@ -110,6 +169,7 @@ class View:
     history: tuple
     recent_reads: tuple
     error: str | None
+    framing: FramingStats
 
 
 @dataclass
@@ -138,11 +198,12 @@ class Acquisition:
         self.recording = None
 
     def ingest(self, chunk, requested, received_at, elapsed):
-        frames = self.parser.feed(chunk)
-        result = ReadResult(
-            requested, len(chunk), len(frames), len(self.parser.buffer), elapsed,
-        )
         with self.lock:
+            frames = self.parser.feed(chunk)
+            result = ReadResult(
+                requested, len(chunk), len(frames), len(self.parser.buffer), elapsed,
+                self.parser.recovering,
+            )
             live_frames = len(frames)
             if self.baseline is None:
                 skip_count = min(max(CALIBRATION_SKIP_FRAMES - self.frame_number, 0), len(frames))
@@ -185,7 +246,7 @@ class Acquisition:
                 self.history.popleft()
             return View(
                 self.raw, self.baseline, self.normalized, self.frame_number,
-                tuple(self.history), tuple(self.recent_reads), self.error,
+                tuple(self.history), tuple(self.recent_reads), self.error, self.parser.stats(),
             )
 
     def take_interval(self, now):
@@ -424,6 +485,9 @@ def render_diagnostics(view, selected, now, rates, recording=None, save_failed=F
     draw_grid(image, view.raw, selected)
     draw_history(image, view, selected, now)
     draw_reads(image, view.recent_reads)
+    framing = view.framing
+    label(image, f"Boundary {framing.boundary_errors}   Short 513 {framing.short_513}   "
+          f"Short 512 {framing.short_512}   Discarded {framing.discarded_bytes} B", 512, 649, 0.38)
     return image
 
 
@@ -474,7 +538,10 @@ def run_display(acquisition):
                 mean_bytes = sum(item.received for item in reads) / len(reads) if reads else 0
                 p95_ms = np.percentile([item.elapsed for item in reads], 95) * 1000 if reads else 0
                 print(f"{rates}     Reads {len(reads)}     Timeouts {timeout_pct:.1f}%     "
-                      f"Mean {mean_bytes:.1f} B     Read p95 {p95_ms:.2f} ms", flush=True)
+                      f"Mean {mean_bytes:.1f} B     Read p95 {p95_ms:.2f} ms     "
+                      f"Boundary {view.framing.boundary_errors}     Short 513/512 "
+                      f"{view.framing.short_513}/{view.framing.short_512}     "
+                      f"Discarded {view.framing.discarded_bytes} B", flush=True)
                 displayed_frames = 0
 
             if view.normalized is not None and view.frame_number != last_drawn:
