@@ -70,12 +70,12 @@ void loop()
     //这个进行列选择的置真和假，实际上是给时钟脉冲，并给进serial一个高电平，这个1就随着链路向下传递了，每进行一遍列的读取，就新给一次
     for (int j = 0; j < COLUMN_COUNT; j++)
     {
-      int raw_reading = analogRead(PIN_ADC_INPUT);
-      // 10-bit (0–1023) -> 8-bit (0–255)
-      byte send_reading = (byte)(raw_reading >> 2);
-      //将10位的ADC转换位8位，若要修改，则需要改python代码的每帧数据包大小，ADC主频时钟等等
-      Serial.write(send_reading);   // <--- binary, 1 byte per sensor
-      //正好一个字节发送一个数据包
+      const uint16_t raw_reading = analogRead(PIN_ADC_INPUT);
+      const uint8_t sample[] = {
+        static_cast<uint8_t>(raw_reading & 0xFF),
+        static_cast<uint8_t>(raw_reading >> 8),
+      };
+      Serial.write(sample, sizeof(sample));  // 10 位结果装入 2 字节，低字节在前
       shiftColumn(false);
       //D3给0（低电平）
     }

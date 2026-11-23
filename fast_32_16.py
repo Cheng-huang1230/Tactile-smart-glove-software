@@ -19,11 +19,15 @@ import serial
 
 MAGIC = b"\xAA\x55"
 ROWS, COLS = 16, 32
-PAYLOAD_BYTES = ROWS * COLS
-FRAME_BYTES = len(MAGIC) + PAYLOAD_BYTES
+ADC_WIRE_DTYPES = {8: np.dtype("u1"), 10: np.dtype("<u2")}
+ADC_FRAME_BYTES = {
+    bits: len(MAGIC) + ROWS * COLS * dtype.itemsize
+    for bits, dtype in ADC_WIRE_DTYPES.items()
+}
+DETECTION_HEADERS = 4
+DETECTION_BUFFER_BYTES = 8 * max(ADC_FRAME_BYTES.values())
 CALIBRATION_SKIP_FRAMES = 10
 CALIBRATION_SAMPLE_FRAMES = 50
-ADC_LEVELS = 256
 
 PORT = "COM6"
 BAUD = 2_000_000
@@ -50,17 +54,28 @@ RECORD_BUTTONS = (
 @dataclass(frozen=True)
 class FramingStats:
     boundary_errors: int
-    short_513: int
-    short_512: int
+    short_one_byte: int
+    short_two_bytes: int
     discarded_bytes: int
+    frame_bytes: int | None
+
+    @property
+    def short_lengths(self):
+        if self.frame_bytes is None:
+            return "-"
+        return f"{self.frame_bytes - 1}/{self.frame_bytes - 2}"
 
 
 class FrameParser:
-    def __init__(self):
+    def __init__(self, adc_bits=None):
+        if adc_bits is not None and adc_bits not in ADC_FRAME_BYTES:
+            raise ValueError("ADC width must be 8 or 10 bits")
+        self.adc_bits = adc_bits
+        self.frame_bytes = ADC_FRAME_BYTES.get(adc_bits)
         self.buffer = bytearray()
         self.boundary_errors = 0
-        self.short_513 = 0
-        self.short_512 = 0
+        self.short_one_byte = 0
+        self.short_two_bytes = 0
         self.discarded_bytes = 0
         self._buffer_offset = 0
         self._recovery_start = None
@@ -70,7 +85,33 @@ class FrameParser:
         return self._recovery_start is not None
 
     def stats(self):
-        return FramingStats(self.boundary_errors, self.short_513, self.short_512, self.discarded_bytes)
+        return FramingStats(
+            self.boundary_errors, self.short_one_byte, self.short_two_bytes,
+            self.discarded_bytes, self.frame_bytes,
+        )
+
+    def decode_payload(self, payload):
+        return np.frombuffer(payload, dtype=ADC_WIRE_DTYPES[self.adc_bits]).reshape(ROWS, COLS)
+
+    def detect_format(self):
+        candidates = {}
+        header = self.buffer.find(MAGIC)
+        while header >= 0:
+            for bits, size in ADC_FRAME_BYTES.items():
+                if bits not in candidates and all(
+                    self.buffer.startswith(MAGIC, header + index * size)
+                    for index in range(1, DETECTION_HEADERS)
+                ):
+                    # Only the lowest two bits of each high byte may be set.
+                    if bits == 10 and max(self.buffer[header + len(MAGIC) + 1:header + size:2]) > 3:
+                        continue
+                    candidates[bits] = header
+            header = self.buffer.find(MAGIC, header + 1)
+        if len(candidates) != 1:
+            return None
+        self.adc_bits, start = candidates.popitem()
+        self.frame_bytes = ADC_FRAME_BYTES[self.adc_bits]
+        return start
 
     def feed(self, chunk):
         """Emit a frame only when the next header confirms its length."""
@@ -78,6 +119,14 @@ class FrameParser:
         header_size = len(MAGIC)
         frames = []
         start = 0
+        if self.frame_bytes is None:
+            start = self.detect_format()
+            if start is None:
+                discard = max(0, len(self.buffer) - DETECTION_BUFFER_BYTES)
+                self.discarded_bytes += discard
+                self._buffer_offset += discard
+                del self.buffer[:discard]
+                return frames
         while True:
             header = self.buffer.find(MAGIC, start)
             if header < 0:
@@ -85,21 +134,29 @@ class FrameParser:
                 keep = start < len(self.buffer) and self.buffer[-1] == MAGIC[0]
                 start = len(self.buffer) - int(keep)
                 break
-            end = header + FRAME_BYTES
-            if end + header_size > len(self.buffer):
-                start = header
-                break
-
+            end = header + self.frame_bytes
             if not self.buffer.startswith(MAGIC, end):
+                short_end = self.buffer.find(MAGIC, end - 2, end + 1)
+                # An early marker puts AA or 55 in the last 10-bit sample's high
+                # byte. Once both marker bytes arrive, the current frame is invalid.
+                early_10bit_header = self.adc_bits == 10 and short_end >= 0
+                if not early_10bit_header and end + header_size > len(self.buffer):
+                    start = header
+                    break
+
                 if not self.recovering:
                     self.boundary_errors += 1
                     self._recovery_start = self._buffer_offset + header
 
-                # Prefer the likely next header after a one- or two-byte loss.
-                # Confirm it against a further header before skipping the short frame.
-                short_end = self.buffer.find(MAGIC, end - 2, end + 1)
+                if early_10bit_header:
+                    # The next loop verifies this candidate before emitting its data.
+                    start = short_end
+                    continue
+
+                # Legacy 8-bit sample bytes can contain AA 55. Confirm the candidate
+                # against a further header before discarding the current frame.
                 if short_end >= 0:
-                    following = short_end + FRAME_BYTES
+                    following = short_end + self.frame_bytes
                     if following + header_size > len(self.buffer):
                         start = header
                         break
@@ -113,17 +170,21 @@ class FrameParser:
 
             if self.recovering:
                 skipped = self._buffer_offset + header - self._recovery_start
-                if skipped == FRAME_BYTES - 1:
-                    self.short_513 += 1
-                elif skipped == FRAME_BYTES - 2:
-                    self.short_512 += 1
+                if skipped == self.frame_bytes - 1:
+                    self.short_one_byte += 1
+                elif skipped == self.frame_bytes - 2:
+                    self.short_two_bytes += 1
                 self._recovery_start = None
 
             payload = bytes(self.buffer[header + header_size:end])
-            frames.append(np.frombuffer(payload, dtype=np.uint8).reshape(ROWS, COLS))
+            frame = self.decode_payload(payload)
+            if self.adc_bits == 10 and frame.max() >= (1 << 10):
+                self.boundary_errors += 1
+            else:
+                frames.append(frame)
             start = end
 
-        self.discarded_bytes += start - len(frames) * FRAME_BYTES
+        self.discarded_bytes += start - len(frames) * self.frame_bytes
         self._buffer_offset += start
         del self.buffer[:start]
         return frames
@@ -137,6 +198,7 @@ class ReadResult:
     tail_bytes: int
     elapsed: float
     recovering: bool
+    frame_bytes: int | None
 
     @property
     def shortfall(self):
@@ -149,14 +211,16 @@ class ReadResult:
 
     @property
     def tail_status(self):
+        if self.frame_bytes is None:
+            return "Detecting"
         if self.recovering:
             return "Resync"
         if self.tail_bytes == 1:
             return "header?"
-        if self.tail_bytes >= FRAME_BYTES:
+        if self.tail_bytes >= self.frame_bytes:
             return "Next hdr"
         if self.tail_bytes:
-            return f"{FRAME_BYTES - self.tail_bytes} B"
+            return f"{self.frame_bytes - self.tail_bytes} B"
         return "-"
 
 
@@ -170,19 +234,21 @@ class View:
     recent_reads: tuple
     error: str | None
     framing: FramingStats
+    adc_bits: int | None
 
 
 @dataclass
 class Recording:
     point: tuple[int, int] | None
     started_at: float
+    adc_bits: int
     samples: list[tuple[float, np.ndarray]] = field(default_factory=list)
     complete: bool = False
 
 
 class Acquisition:
-    def __init__(self):
-        self.parser = FrameParser()
+    def __init__(self, adc_bits=None):
+        self.parser = FrameParser(adc_bits)
         self.lock = threading.Lock()
         self.raw = None
         self.baseline = None
@@ -199,10 +265,13 @@ class Acquisition:
 
     def ingest(self, chunk, requested, received_at, elapsed):
         with self.lock:
+            detecting = self.parser.adc_bits is None
             frames = self.parser.feed(chunk)
+            if detecting and self.parser.adc_bits is not None:
+                print(f"Detected ADC {self.parser.adc_bits}-bit, {self.parser.frame_bytes} B/frame", flush=True)
             result = ReadResult(
                 requested, len(chunk), len(frames), len(self.parser.buffer), elapsed,
-                self.parser.recovering,
+                self.parser.recovering, self.parser.frame_bytes,
             )
             live_frames = len(frames)
             if self.baseline is None:
@@ -233,7 +302,8 @@ class Acquisition:
                     recording.samples.extend((received_at, frame) for frame in frames)
 
             if live_frames:
-                self.normalized = np.maximum(self.raw - self.baseline, 0) / (ADC_LEVELS - self.baseline)
+                adc_levels = 1 << self.parser.adc_bits
+                self.normalized = np.maximum(self.raw - self.baseline, 0) / (adc_levels - self.baseline)
 
             self.recent_reads.append(result)
             if self.interval_start is not None:
@@ -247,6 +317,7 @@ class Acquisition:
             return View(
                 self.raw, self.baseline, self.normalized, self.frame_number,
                 tuple(self.history), tuple(self.recent_reads), self.error, self.parser.stats(),
+                self.parser.adc_bits,
             )
 
     def take_interval(self, now):
@@ -261,8 +332,8 @@ class Acquisition:
 
     def start_recording(self, point, now):
         with self.lock:
-            if self.recording is None and self.error is None:
-                self.recording = Recording(point, now)
+            if self.parser.adc_bits is not None and self.recording is None and self.error is None:
+                self.recording = Recording(point, now, self.parser.adc_bits)
                 return self.recording
         return None
 
@@ -291,8 +362,9 @@ def write_recording(recording):
         columns = ["row", "col", "raw_adc"]
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     suffix = "" if recording.complete else "_partial"
-    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-    path = RECORDINGS_DIR / f"{prefix}_{stamp}{suffix}.csv"
+    directory = RECORDINGS_DIR / "adc10" if recording.adc_bits == 10 else RECORDINGS_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{prefix}_{stamp}{suffix}.csv"
 
     temporary = None
     try:
@@ -324,7 +396,8 @@ def save_recording(acquisition, include_partial=False):
     acquisition.clear_saved_recording()
     kind = "recording" if recording.complete else "partial recording"
     print(f"Saved {kind} ({len(recording.samples)} samples) to {path}", flush=True)
-    return True, f"Saved {len(recording.samples)} samples to recordings/"
+    directory = path.parent.relative_to(RECORDINGS_DIR.parent).as_posix()
+    return True, f"Saved {len(recording.samples)} samples to {directory}/"
 
 
 def read_serial(port, read_bytes, timeout_seconds, acquisition, stop):
@@ -364,7 +437,7 @@ def label(image, text, x, y, scale=0.42, color=(224, 229, 234)):
     cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
 
 
-def draw_grid(image, raw, selected):
+def draw_grid(image, raw, selected, adc_bits):
     grid_color = (62, 70, 80)
     right = GRID_X + COLS * CELL_WIDTH
     bottom = GRID_Y + ROWS * CELL_HEIGHT
@@ -383,31 +456,35 @@ def draw_grid(image, raw, selected):
         if row < ROWS:
             label(image, str(row), 8, y + 15, 0.36)
     if raw is not None:
+        width, scale = (4, 0.32) if adc_bits == 10 else (3, 0.38)
         for (row, col), value in np.ndenumerate(raw):
-            label(image, f"{value:>3}", GRID_X + col * CELL_WIDTH + 3,
-                  GRID_Y + row * CELL_HEIGHT + 15, 0.38)
+            label(image, f"{value:>{width}}", GRID_X + col * CELL_WIDTH + 3,
+                  GRID_Y + row * CELL_HEIGHT + 15, scale)
 
 
 def draw_history(image, view, selected, now):
     left, right = 42, 478
     top, bottom = 464, 627
     label(image, "Raw ADC over the last 10 s", left, 451)
-    for value in (0, 64, 128, 192, 255):
-        y = bottom - round((bottom - top) * value / 255)
-        cv2.line(image, (left, y), (right, y), (62, 70, 80), 1)
-        label(image, f"{value:>3}", 10, y + 4, 0.35)
     label(image, "-10 s", left, 645, 0.35)
     label(image, "Now", right - 25, 645, 0.35)
-
+    if view.adc_bits is None:
+        return
+    adc_levels = 1 << view.adc_bits
+    adc_max = adc_levels - 1
+    for value in (*range(0, adc_levels, adc_levels // 4), adc_max):
+        y = bottom - round((bottom - top) * value / adc_max)
+        cv2.line(image, (left, y), (right, y), (62, 70, 80), 1)
+        label(image, f"{value:>3}", 10, y + 4, 0.35)
     if view.baseline is not None:
-        baseline_y = bottom - round((bottom - top) * float(view.baseline[selected]) / 255)
+        baseline_y = bottom - round((bottom - top) * float(view.baseline[selected]) / adc_max)
         cv2.line(image, (left, baseline_y), (right, baseline_y), (56, 160, 240), 1, cv2.LINE_AA)
         label(image, "Baseline", right - 62, 451, 0.35, (56, 160, 240))
     if view.history:
         points = np.asarray(
             [
                 (left + round((right - left) * (1 - (now - stamp) / HISTORY_SECONDS)),
-                 bottom - round((bottom - top) * int(frame[selected]) / 255))
+                 bottom - round((bottom - top) * int(frame[selected]) / adc_max))
                 for stamp, frame in view.history
             ],
             dtype=np.int32,
@@ -446,14 +523,20 @@ def draw_reads(image, recent_reads):
 
 def render_diagnostics(view, selected, now, rates, recording=None, save_failed=False, record_status=""):
     image = np.full((PANEL_HEIGHT, PANEL_WIDTH, 3), (30, 35, 43), dtype=np.uint8)
-    if view.baseline is not None:
+    if view.adc_bits is None:
+        lengths = " / ".join(f"{size} B" for size in ADC_FRAME_BYTES.values())
+        progress = f"Detecting {lengths} frames"
+    elif view.baseline is not None:
         progress = rates
+    elif view.frame_number == 0 and view.framing.boundary_errors:
+        progress = f"No valid {view.framing.frame_bytes} B frames yet. Check --adc-bits."
     elif view.frame_number < CALIBRATION_SKIP_FRAMES:
         progress = f"Warm-up {view.frame_number}/{CALIBRATION_SKIP_FRAMES}"
     else:
         sampled = view.frame_number - CALIBRATION_SKIP_FRAMES
         progress = f"Calibrating {sampled}/{CALIBRATION_SAMPLE_FRAMES}"
-    label(image, "Raw ADC   0-255 counts", GRID_X, 24, 0.56)
+    adc_range = "" if view.adc_bits is None else f"   0-{(1 << view.adc_bits) - 1} counts"
+    label(image, f"Raw ADC{adc_range}", GRID_X, 24, 0.56)
     if view.error:
         label(image, f"Serial error: {view.error}"[:100], 290, 24, 0.45, (94, 126, 252))
     else:
@@ -476,18 +559,19 @@ def render_diagnostics(view, selected, now, rates, recording=None, save_failed=F
         active = recording is not None and (recording.point is None) == all_points
         if active:
             title = "Retry save" if save_failed else "Recording"
-        enabled = recording is None or (active and save_failed)
+        enabled = view.adc_bits is not None and (recording is None or (active and save_failed))
         color = (109, 103, 44) if enabled else (62, 70, 80)
         cv2.rectangle(image, (left, top), (right, bottom), color, -1)
         label(image, title, left + 14, top + 20)
     if record_status:
         label(image, record_status, 480, 48)
-    draw_grid(image, view.raw, selected)
+    draw_grid(image, view.raw, selected, view.adc_bits)
     draw_history(image, view, selected, now)
     draw_reads(image, view.recent_reads)
     framing = view.framing
-    label(image, f"Boundary {framing.boundary_errors}   Short 513 {framing.short_513}   "
-          f"Short 512 {framing.short_512}   Discarded {framing.discarded_bytes} B", 512, 649, 0.38)
+    label(image, f"Boundary {framing.boundary_errors}   Short {framing.short_lengths} "
+          f"{framing.short_one_byte}/{framing.short_two_bytes}   "
+          f"Discarded {framing.discarded_bytes} B", 512, 649, 0.38)
     return image
 
 
@@ -537,11 +621,12 @@ def run_display(acquisition):
                 timeout_pct = 100 * sum(item.timed_out for item in reads) / len(reads) if reads else 0
                 mean_bytes = sum(item.received for item in reads) / len(reads) if reads else 0
                 p95_ms = np.percentile([item.elapsed for item in reads], 95) * 1000 if reads else 0
+                framing = view.framing
                 print(f"{rates}     Reads {len(reads)}     Timeouts {timeout_pct:.1f}%     "
                       f"Mean {mean_bytes:.1f} B     Read p95 {p95_ms:.2f} ms     "
-                      f"Boundary {view.framing.boundary_errors}     Short 513/512 "
-                      f"{view.framing.short_513}/{view.framing.short_512}     "
-                      f"Discarded {view.framing.discarded_bytes} B", flush=True)
+                      f"Boundary {framing.boundary_errors}     Short {framing.short_lengths} "
+                      f"{framing.short_one_byte}/{framing.short_two_bytes}     "
+                      f"Discarded {framing.discarded_bytes} B", flush=True)
                 displayed_frames = 0
 
             if view.normalized is not None and view.frame_number != last_drawn:
@@ -580,6 +665,10 @@ def run_display(acquisition):
 def main():
     parser = argparse.ArgumentParser(description="Display FlexiTac raw ADC and serial diagnostics.")
     parser.add_argument(
+        "--adc-bits", type=int, choices=tuple(ADC_FRAME_BYTES),
+        help="force the firmware's ADC wire format (default: auto-detect)",
+    )
+    parser.add_argument(
         "--read-bytes", type=int, default=READ_BYTES,
         help="bytes requested per read (default: %(default)s)",
     )
@@ -593,13 +682,16 @@ def main():
     if not math.isfinite(args.timeout_ms) or args.timeout_ms <= 0:
         parser.error("--timeout-ms must be finite and positive")
 
-    acquisition = Acquisition()
+    acquisition = Acquisition(args.adc_bits)
     stop = threading.Event()
     recording_saved = None
     try:
         with serial.Serial(PORT, BAUD, timeout=0) as port:
             port.reset_input_buffer()
-            print(f"{PORT}  {BAUD} baud  read {args.read_bytes} B  "
+            adc_format = "ADC auto (8/10-bit)" if args.adc_bits is None else (
+                f"ADC {args.adc_bits}-bit  {acquisition.parser.frame_bytes} B/frame"
+            )
+            print(f"{PORT}  {BAUD} baud  {adc_format}  read {args.read_bytes} B  "
                   f"timeout {args.timeout_ms:g} ms (software deadline)", flush=True)
             reader = threading.Thread(
                 target=read_serial,
