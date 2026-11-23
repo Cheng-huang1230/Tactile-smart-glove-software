@@ -36,6 +36,7 @@ TIMEOUT_MS = 5.0
 READ_POLL_SECONDS = 0.001
 HISTORY_SECONDS = 10
 DISPLAY_HZ = 30
+HEATMAP_MAX_DELTA = 256
 RECORD_SECONDS = 10
 RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
 
@@ -302,8 +303,8 @@ class Acquisition:
                     recording.samples.extend((received_at, frame) for frame in frames)
 
             if live_frames:
-                adc_levels = 1 << self.parser.adc_bits
-                self.normalized = np.maximum(self.raw - self.baseline, 0) / (adc_levels - self.baseline)
+                delta = self.raw - self.baseline
+                self.normalized = np.clip(delta, 0, HEATMAP_MAX_DELTA) / HEATMAP_MAX_DELTA
 
             self.recent_reads.append(result)
             if self.interval_start is not None:
