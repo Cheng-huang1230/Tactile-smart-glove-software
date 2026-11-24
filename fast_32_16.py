@@ -4,13 +4,15 @@ import argparse
 from collections import deque
 import csv
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import math
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
+import tkinter as tk
+from tkinter import filedialog
 
 import cv2
 import numpy as np
@@ -37,8 +39,10 @@ READ_POLL_SECONDS = 0.001
 HISTORY_SECONDS = 10
 DISPLAY_HZ = 30
 HEATMAP_MAX_DELTA = 256
-RECORD_SECONDS = 10
+POINT_RECORD_SECONDS = 10
+ALL_RECORD_SECONDS = 25
 RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
+EXPERIMENT_DIR = Path(__file__).resolve().parents[2] / "Hardware" / "material-experiment"
 
 HEATMAP_WINDOW = "Contact Data_left"
 DIAGNOSTICS_WINDOW = "Raw ADC and serial diagnostics"
@@ -243,8 +247,22 @@ class Recording:
     point: tuple[int, int] | None
     started_at: float
     adc_bits: int
+    started_wall: datetime = field(default_factory=lambda: datetime.now().astimezone())
     samples: list[tuple[float, np.ndarray]] = field(default_factory=list)
+    ended_at: float | None = None
     complete: bool = False
+
+    @property
+    def duration(self):
+        return ALL_RECORD_SECONDS if self.point is None else POINT_RECORD_SECONDS
+
+    @property
+    def deadline(self):
+        return self.started_at + self.duration
+
+    def finish(self, now):
+        self.ended_at = min(now, self.deadline)
+        self.complete = now >= self.deadline
 
 
 class Acquisition:
@@ -263,6 +281,7 @@ class Acquisition:
         self.interval_frames = 0
         self.error = None
         self.recording = None
+        self.last_export_dir = None
 
     def ingest(self, chunk, requested, received_at, elapsed):
         with self.lock:
@@ -296,9 +315,9 @@ class Acquisition:
                 self.frame_number += len(frames)
 
             recording = self.recording
-            if recording is not None and not recording.complete:
-                if received_at >= recording.started_at + RECORD_SECONDS:
-                    recording.complete = True
+            if recording is not None and recording.ended_at is None:
+                if received_at >= recording.deadline:
+                    recording.finish(received_at)
                 elif received_at >= recording.started_at:
                     recording.samples.extend((received_at, frame) for frame in frames)
 
@@ -343,29 +362,70 @@ class Acquisition:
             # Only hand off the samples once the reader has crossed the deadline,
             # failed, or joined during shutdown.
             recording = self.recording
-            if recording is not None and (recording.complete or self.error is not None or include_partial):
-                return recording
-        return None
+            if recording is None:
+                return None
+            if recording.ended_at is None:
+                if self.error is None and not include_partial:
+                    return None
+                recording.finish(time.perf_counter())
+            return recording
 
     def clear_saved_recording(self):
         with self.lock:
             self.recording = None
 
 
-def write_recording(recording):
-    point = recording.point
-    if point is None:
+def default_recording_path(recording):
+    if recording.point is None:
         prefix = "raw_all"
-        columns = [f"r{row:02d}_c{col:02d}" for row in range(ROWS) for col in range(COLS)]
     else:
-        row, col = point
+        row, col = recording.point
         prefix = f"raw_r{row:02d}_c{col:02d}"
-        columns = ["row", "col", "raw_adc"]
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    stamp = recording.started_wall.strftime("%Y%m%d_%H%M%S_%f")
     suffix = "" if recording.complete else "_partial"
     directory = RECORDINGS_DIR / "adc10" if recording.adc_bits == 10 else RECORDINGS_DIR
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{prefix}_{stamp}{suffix}.csv"
+    return directory / f"{prefix}_{stamp}{suffix}.csv"
+
+
+def choose_recording_path(default_path, initial_dir):
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        filename = filedialog.asksaveasfilename(
+            parent=root, title="Save FlexiTac recording", initialdir=str(initial_dir),
+            initialfile=default_path.name, defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")], confirmoverwrite=True,
+        )
+    finally:
+        root.destroy()
+    return Path(filename) if filename else None
+
+
+def write_recording(recording, path):
+    point = recording.point
+    if point is None:
+        columns = [f"r{row:02d}_c{col:02d}" for row in range(ROWS) for col in range(COLS)]
+    else:
+        columns = ["row", "col", "raw_adc"]
+
+    elapsed = recording.ended_at - recording.started_at
+    metadata = {
+        "started_at": recording.started_wall.isoformat(timespec="milliseconds"),
+        "ended_at": (recording.started_wall + timedelta(seconds=elapsed)).isoformat(timespec="milliseconds"),
+        "mode": "all_points" if point is None else "point",
+        "status": "complete" if recording.complete else "partial",
+        "planned_duration_s": recording.duration,
+        "duration_s": f"{elapsed:.6f}",
+        "samples": len(recording.samples),
+        "adc_bits": recording.adc_bits,
+        "array_rows": ROWS,
+        "array_cols": COLS,
+        "serial_port": PORT,
+        "baud": BAUD,
+    }
+    if point is not None:
+        metadata.update(row=point[0], col=point[1])
 
     temporary = None
     try:
@@ -374,31 +434,44 @@ def write_recording(recording):
         ) as file:
             temporary = Path(file.name)
             writer = csv.writer(file)
+            writer.writerows((f"# {key}", value) for key, value in metadata.items())
             writer.writerow(("sample", "time_s", *columns))
             for index, (received_at, frame) in enumerate(recording.samples, start=1):
                 values = frame.ravel().tolist() if point is None else (*point, int(frame[point]))
                 writer.writerow((index, f"{received_at - recording.started_at:.6f}", *values))
         temporary.replace(path)
-        return path
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def save_recording(acquisition, include_partial=False):
-    recording = acquisition.recording_to_save(include_partial)
+def save_recording(acquisition, on_exit=False):
+    recording = acquisition.recording_to_save(include_partial=on_exit)
     if recording is None:
         return None
+    default_path = default_recording_path(recording)
     try:
-        path = write_recording(recording)
-    except OSError as error:
+        if on_exit:
+            path = default_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            initial_dir = acquisition.last_export_dir or EXPERIMENT_DIR
+            if not initial_dir.is_dir():
+                initial_dir = RECORDINGS_DIR if RECORDINGS_DIR.is_dir() else Path(__file__).resolve().parent
+            path = choose_recording_path(default_path, initial_dir)
+            if path is None:
+                return False, "Save canceled. Click Save CSV."
+            if path.suffix.lower() != ".csv":
+                return False, "Use a .csv filename. Click Save CSV."
+        write_recording(recording, path)
+    except (OSError, tk.TclError) as error:
         print(f"Could not save recording: {error}", file=sys.stderr, flush=True)
-        return False, "Save failed. Click Retry save or see terminal."
+        return False, "Save failed. Click Save CSV."
+    acquisition.last_export_dir = path.parent
     acquisition.clear_saved_recording()
     kind = "recording" if recording.complete else "partial recording"
     print(f"Saved {kind} ({len(recording.samples)} samples) to {path}", flush=True)
-    directory = path.parent.relative_to(RECORDINGS_DIR.parent).as_posix()
-    return True, f"Saved {len(recording.samples)} samples to {directory}/"
+    return True, f"Saved {len(recording.samples)} samples"
 
 
 def read_serial(port, read_bytes, timeout_seconds, acquisition, stop):
@@ -522,7 +595,7 @@ def draw_reads(image, recent_reads):
             label(image, value, x, 473 + index * 16, 0.37)
 
 
-def render_diagnostics(view, selected, now, rates, recording=None, save_failed=False, record_status=""):
+def render_diagnostics(view, selected, now, rates, recording=None, save_pending=False, record_status=""):
     image = np.full((PANEL_HEIGHT, PANEL_WIDTH, 3), (30, 35, 43), dtype=np.uint8)
     if view.adc_bits is None:
         lengths = " / ".join(f"{size} B" for size in ADC_FRAME_BYTES.values())
@@ -559,8 +632,8 @@ def render_diagnostics(view, selected, now, rates, recording=None, save_failed=F
     for all_points, title, (left, top, right, bottom) in RECORD_BUTTONS:
         active = recording is not None and (recording.point is None) == all_points
         if active:
-            title = "Retry save" if save_failed else "Recording"
-        enabled = view.adc_bits is not None and (recording is None or (active and save_failed))
+            title = "Save CSV" if save_pending else "Recording"
+        enabled = view.adc_bits is not None and (recording is None or (active and save_pending))
         color = (109, 103, 44) if enabled else (62, 70, 80)
         cv2.rectangle(image, (left, top), (right, bottom), color, -1)
         label(image, title, left + 14, top + 20)
@@ -579,11 +652,11 @@ def render_diagnostics(view, selected, now, rates, recording=None, save_failed=F
 def run_display(acquisition):
     selected = (0, 0)
     recording = None
-    save_failed = False
+    save_pending = False
     record_status = ""
 
     def handle_click(event, x, y, _flags, _param):
-        nonlocal selected, recording, save_failed
+        nonlocal selected, recording, save_pending
         if event != cv2.EVENT_LBUTTONDOWN:
             return
         for all_points, _, (left, top, right, bottom) in RECORD_BUTTONS:
@@ -591,8 +664,8 @@ def run_display(acquisition):
                 if recording is None:
                     point = None if all_points else selected
                     recording = acquisition.start_recording(point, time.perf_counter())
-                elif save_failed and (recording.point is None) == all_points:
-                    save_failed = False
+                elif save_pending and (recording.point is None) == all_points:
+                    save_pending = False
                 return
         point = grid_point(x, y)
         if point is not None:
@@ -636,19 +709,19 @@ def run_display(acquisition):
                 last_drawn = view.frame_number
                 displayed_frames += 1
 
-            if recording is not None and not save_failed:
+            if recording is not None and not save_pending:
                 outcome = save_recording(acquisition)
                 if outcome is not None:
                     saved, record_status = outcome
-                    save_failed = not saved
+                    save_pending = not saved
                     if saved:
                         recording = None
                 else:
                     point = recording.point
                     target = "all points" if point is None else f"r{point[0]} c{point[1]}"
-                    elapsed = min(now - recording.started_at, RECORD_SECONDS)
-                    record_status = f"Recording {target}   {elapsed:.1f}/{RECORD_SECONDS} s"
-            panel = render_diagnostics(view, selected, now, rates, recording, save_failed, record_status)
+                    elapsed = min(now - recording.started_at, recording.duration)
+                    record_status = f"Recording {target}   {elapsed:.1f}/{recording.duration} s"
+            panel = render_diagnostics(view, selected, now, rates, recording, save_pending, record_status)
             cv2.imshow(DIAGNOSTICS_WINDOW, panel)
 
         key = cv2.waitKey(5) & 0xFF
@@ -706,7 +779,7 @@ def main():
                 while reader.is_alive():
                     port.cancel_read()
                     reader.join(0.05)
-                recording_saved = save_recording(acquisition, include_partial=True)
+                recording_saved = save_recording(acquisition, on_exit=True)
                 cv2.destroyAllWindows()
     except serial.SerialException as error:
         print(f"Serial error: {error}", file=sys.stderr)
